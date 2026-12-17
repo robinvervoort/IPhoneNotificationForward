@@ -10,6 +10,7 @@ signatures ('o', 's', 'u') from the real annotation strings.
 """
 
 # ruff: noqa: F821  (dbus-next reads D-Bus type codes like "o" from annotations)
+import asyncio
 import logging
 
 from dbus_next import BusType, Variant
@@ -75,13 +76,55 @@ def pick_adapter(wanted: str, available: list[str]) -> str:
     return adapters[0]
 
 
-async def resolve_adapter(wanted: str) -> str:
+async def list_adapters() -> list[str]:
     bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
     try:
         node = await bus.introspect("org.bluez", "/org/bluez")
-        return pick_adapter(wanted, [child.name for child in node.nodes])
+        return [child.name for child in node.nodes]
     finally:
         bus.disconnect()
+
+
+async def resolve_adapter(wanted: str) -> str:
+    return pick_adapter(wanted, await list_adapters())
+
+
+def replacement_adapter(current: str, available: list[str]) -> str | None:
+    """The adapter to move to when `current` has disappeared, else None.
+
+    None while `current` still exists, and also while no adapter exists at all
+    (the dongle is being re-detected; it may come back under the same name)."""
+    adapters = sorted(a for a in available if a.startswith("hci"))
+    if current in adapters or not adapters:
+        return None
+    return adapters[0]
+
+
+async def watch_adapter(current: str, on_renumbered, interval: float = 60, confirm: int = 2,
+                        lister=list_adapters, sleep=asyncio.sleep) -> str:
+    """Check every `interval` seconds that `current` still exists.
+
+    The bridge picks its adapter once, at start. When Linux renumbers the USB
+    dongle while the bridge runs (hci1 -> hci0), the bridge would keep serving
+    an adapter that no longer exists and the iPhone could not reach it. Once
+    `current` has been missing for `confirm` checks in a row while another
+    adapter exists, calls ``on_renumbered(new)`` and returns the new name."""
+    missing = 0
+    while True:
+        await sleep(interval)
+        try:
+            new = replacement_adapter(current, await lister())
+        except Exception as e:  # noqa: BLE001 - BlueZ briefly gone; try again next time
+            log.debug("Could not list Bluetooth adapters: %s", e)
+            continue
+        if new is None:
+            missing = 0
+            continue
+        missing += 1
+        if missing >= confirm:
+            log.warning("Bluetooth adapter %s disappeared; %s is there now", current, new)
+            on_renumbered(new)
+            return new
 
 
 async def setup_pairing(adapter: str) -> MessageBus:

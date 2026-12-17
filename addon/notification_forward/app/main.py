@@ -6,12 +6,14 @@ import asyncio
 import json
 import logging
 import os
+import sys
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import aiohttp
 
 from . import hci_trace
+from .agent import watch_adapter
 from .ble import BleServer
 from .bridge import Bridge
 from .ha import INTERNAL_THREADS, HomeAssistant, NotificationSink
@@ -120,6 +122,18 @@ async def heartbeat(session: aiohttp.ClientSession, ha: HomeAssistant, url: str)
         await asyncio.sleep(HEARTBEAT_INTERVAL)
 
 
+def restart_on_new_adapter(adapter: str) -> None:
+    """Start the bridge again in place, so it sets up Bluetooth on `adapter`.
+
+    Re-creating the GATT server, agent and advertisement on a new adapter
+    inside a running process is fragile; a fresh start does exactly what a
+    manual app restart does. Notification state and statistics are already
+    saved to /data as they change."""
+    log.warning("Restarting the bridge on %s", adapter)
+    logging.shutdown()
+    os.execv(sys.executable, [sys.executable, "-m", "app.main"])
+
+
 def load_options() -> dict:
     defaults = {
         "adapter": "hci0",
@@ -194,6 +208,8 @@ async def run() -> None:
                 await ble.start()
             except Exception:  # noqa: BLE001
                 log.exception("Bluetooth could not start; internet deliveries keep working")
+            if ble.adapter:
+                await watch_adapter(ble.adapter, restart_on_new_adapter)
 
         loop.create_task(start_bluetooth())
         await ha.listen(opts["inbound_event_type"], on_inbound)

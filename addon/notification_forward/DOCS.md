@@ -10,7 +10,7 @@ webhook automation, iPhone app).
 
 | Option | Default | Meaning |
 |---|---|---|
-| `adapter` | `hci0` | Bluetooth adapter to advertise on |
+| `adapter` | `hci0` | Bluetooth adapter to advertise on. If it doesn't exist (Linux renumbered the USB dongle, e.g. hci0 → hci1), the bridge uses the adapter that does; it also checks every minute and restarts itself on the new adapter when the dongle is renumbered while it runs |
 | `device_name` | `NotifFwd` | Advertised name (keep it short, max ~8 chars) |
 | `event_type` | `iphone_notification` | Event fired per notification |
 | `sensor_entity` | `sensor.iphone_last_notification` | Sensor updated with the latest notification |
