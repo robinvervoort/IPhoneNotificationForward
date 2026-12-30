@@ -10,8 +10,12 @@ name: iOS app
 #   ASC_ISSUER_ID   App Store Connect API issuer ID
 #   ASC_KEY_P8      full contents of the AuthKey_XXXX.p8 file
 
+# Branch pushes don't build: their pull request compiles them, and main
+# builds once more after the merge. Each run needs a macOS 26 runner, and
+# GitHub often has too few of those (jobs then wait and get cancelled).
 on:
   push:
+    branches: [main]
     paths: ["ios/**", ".github/workflows/ios.yml"]
   pull_request:
     paths: ["ios/**", ".github/workflows/ios.yml"]
@@ -22,12 +26,14 @@ on:
         type: boolean
         default: true
 
-# One signing build at a time across all branches: each run creates (and
-# afterwards revokes) a development certificate, so overlapping runs would
-# revoke each other's certificate mid-build. Queue instead of cancelling.
+# One signing build at a time: each run creates (and afterwards revokes) a
+# development certificate, so overlapping runs would revoke each other's
+# certificate mid-build. Queue instead of cancelling. Pull requests only
+# compile, so they don't wait for that lock; a newer push to the same pull
+# request cancels its older run.
 concurrency:
-  group: ios-signing
-  cancel-in-progress: false
+  group: ${{ github.event_name == 'pull_request' && format('ios-pr-{0}', github.event.pull_request.number) || 'ios-signing' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
