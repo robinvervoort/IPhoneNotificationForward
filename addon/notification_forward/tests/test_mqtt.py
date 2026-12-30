@@ -43,6 +43,7 @@ def test_discovery_puts_everything_on_one_device(tmp_path):
         "homeassistant/sensor/notification_forward/last/config",
         "homeassistant/event/notification_forward/notification/config",
         "homeassistant/sensor/notification_forward/count_total/config",
+        "homeassistant/binary_sensor/notification_forward/internet_problem/config",
     }
     assert {c["device"]["identifiers"][0] for c in configs.values()} == {"notification_forward_bridge"}
     last = configs["homeassistant/sensor/notification_forward/last/config"]
@@ -100,3 +101,20 @@ def test_without_mqtt_falls_back_to_rest_sensor():
     sink = NotificationSink(ha, "iphone_notification", "sensor.iphone_last_notification")
     asyncio.run(sink.handle({"action": "add", "app": "A", "title": "T"}))
     assert ha.states[0][0] == "sensor.iphone_last_notification" and ha.states[0][1] == "A: T"
+
+
+def test_internet_problem_sensor(tmp_path):
+    pub = make(tmp_path)
+    asyncio.run(pub.publish_all())
+    assert "homeassistant/binary_sensor/notification_forward/internet_problem/config" in topics(pub)
+    assert mqtt.INTERNET_STATE not in topics(pub)        # unknown since start: keep HA's retained state
+    asyncio.run(pub.internet_result("message index 11694 too far ahead of 3080"))
+    state = [p for t, p, _ in pub.client.published if t == mqtt.INTERNET_STATE]
+    attrs = [p for t, p, _ in pub.client.published if t == mqtt.INTERNET_ATTRS]
+    assert state[-1] == "ON"
+    assert attrs[-1]["rejected"] == 1 and "too far ahead" in attrs[-1]["last_reason"]
+    asyncio.run(pub.internet_result(None))
+    state = [p for t, p, _ in pub.client.published if t == mqtt.INTERNET_STATE]
+    attrs = [p for t, p, _ in pub.client.published if t == mqtt.INTERNET_ATTRS]
+    assert state[-1] == "OFF"
+    assert attrs[-1]["rejected"] == 1 and attrs[-1]["last_delivered"]

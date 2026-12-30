@@ -70,7 +70,7 @@ struct ContentView: View {
                 }
 
                 Section {
-                    Button("Test \u{201C}not forwarded\u{201D} warning") {
+                    Button("Preview \u{201C}not forwarded\u{201D} warning") {
                         Task {
                             await DeliveryAlert.deliveryFailed(reason: "test", delay: 5)
                             diagnostics = DiagnosticLog.read()
@@ -80,7 +80,9 @@ struct ContentView: View {
                     Text("Delivery warning")
                 } footer: {
                     Text("If a notification can't be delivered to Home Assistant, this iPhone warns you "
-                         + "after a minute. The test shows the warning in 5 seconds; lock the phone to see it.")
+                         + "after a minute. The test only shows what that warning looks like, in 5 seconds "
+                         + "(lock the phone to see it): it sends nothing to Home Assistant, so it doesn't "
+                         + "prove forwarding works. For that, check that a real notification reaches it.")
                 }
 
                 if let error = manager.lastError {

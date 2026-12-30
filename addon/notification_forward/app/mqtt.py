@@ -11,6 +11,10 @@ Entities (all under the device "iPhone Notification Forward"):
           alerts (summary matches), items
 * sensor  <Summary> alerts (N days)  one per configured alert summary (e.g. Zabbix), N = its days:
           attributes top_<group> (e.g. top_problem, top_host), per_day, recent
+* binary_sensor  Internet delivery problem  on when the last internet delivery
+          was rejected (the webhook still answers 200, so the iPhone can't tell);
+          attributes rejected (since the bridge started), last_reason,
+          last_rejected, last_delivered
 
 Counters are `total_increasing`, so Home Assistant keeps long-term
 statistics (per hour/day/month) for them. Counts persist in /data.
@@ -44,6 +48,8 @@ WEEK_STATE = f"{PREFIX}/stats/week/state"
 WEEK_ATTRS = f"{PREFIX}/stats/week/attributes"
 NIGHT_STATE = f"{PREFIX}/stats/night/state"
 NIGHT_ATTRS = f"{PREFIX}/stats/night/attributes"
+INTERNET_STATE = f"{PREFIX}/internet/state"
+INTERNET_ATTRS = f"{PREFIX}/internet/attributes"
 
 
 def slug(text: str) -> str:
@@ -124,6 +130,21 @@ def event_config(version: str) -> tuple[str, dict]:
         "state_topic": EVENT,
         "event_types": EVENT_TYPES,
         "icon": "mdi:bell-ring",
+    }
+
+
+def internet_config(version: str) -> tuple[str, dict]:
+    return f"{DISCOVERY}/binary_sensor/{PREFIX}/internet_problem/config", {
+        **_common(version),
+        "name": "Internet delivery problem",
+        "unique_id": f"{PREFIX}_internet_problem",
+        "default_entity_id": "binary_sensor.iphone_internet_delivery_problem",
+        "device_class": "problem",
+        "state_topic": INTERNET_STATE,
+        "json_attributes_topic": INTERNET_ATTRS,
+        "payload_on": "ON",
+        "payload_off": "OFF",
+        "entity_category": "diagnostic",
     }
 
 
@@ -225,6 +246,10 @@ class MqttPublisher:
         self.client: aiomqtt.Client | None = None
         self.last_state: str | None = None
         self.last_attrs: dict | None = None
+        # None until the first internet delivery since start: HA keeps the retained state.
+        self.internet_problem: bool | None = None
+        self.internet_attrs: dict = {"rejected": 0, "last_reason": None,
+                                     "last_rejected": None, "last_delivered": None}
 
     # -- publishing -------------------------------------------------------
 
@@ -238,7 +263,8 @@ class MqttPublisher:
     async def publish_all(self) -> None:
         """Discovery for every entity plus current states (on connect / HA restart)."""
         for topic, config in (last_config(self.version, self.last_entity_id),
-                              event_config(self.version), total_config(self.version)):
+                              event_config(self.version), total_config(self.version),
+                              internet_config(self.version)):
             await self._pub(topic, config)
         for bundle_id, entry in self.counts.apps.items():
             await self._publish_app(bundle_id, entry["name"], discovery=True)
@@ -254,6 +280,8 @@ class MqttPublisher:
         if self.last_state is not None:
             await self._pub(LAST_STATE, self.last_state)
             await self._pub(LAST_ATTRS, self.last_attrs or {})
+        if self.internet_problem is not None:
+            await self._publish_internet()
         await self._pub(AVAILABILITY, "online")
 
     async def _publish_app(self, bundle_id: str, name: str, discovery: bool) -> None:
@@ -279,6 +307,22 @@ class MqttPublisher:
             state_topic, attrs_topic = summary_topics(rule)
             await self._pub(state_topic, str(summary["total"]))
             await self._pub(attrs_topic, {k: v for k, v in summary.items() if k != "total"})
+
+    async def internet_result(self, error: str | None) -> None:
+        """Record one internet delivery: None when it was decrypted, else why not."""
+        now = datetime.now().astimezone().isoformat(timespec="seconds")
+        if error is None:
+            self.internet_attrs["last_delivered"] = now
+        else:
+            self.internet_attrs["rejected"] += 1
+            self.internet_attrs["last_reason"] = error
+            self.internet_attrs["last_rejected"] = now
+        self.internet_problem = error is not None
+        await self._publish_internet()
+
+    async def _publish_internet(self) -> None:
+        await self._pub(INTERNET_ATTRS, self.internet_attrs)
+        await self._pub(INTERNET_STATE, "ON" if self.internet_problem else "OFF")
 
     async def event(self, note: dict) -> None:
         """Only the event entity (internal notifications such as the health check)."""

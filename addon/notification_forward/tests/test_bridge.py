@@ -32,8 +32,8 @@ def xwing_encapsulate(pk: bytes):
 class FakeIPhone:
     """Plays the role of iOS + the three app extensions."""
 
-    def __init__(self, bridge: Bridge, suite="xWing"):
-        self.bridge, self.suite = bridge, suite
+    def __init__(self, bridge: Bridge, suite="xWing", ident=IDENT):
+        self.bridge, self.suite, self.ident = bridge, suite, ident
         rx = protocol.Reassembler()
         # GET_PUBKEY through the framing layer, as the BLE link would.
         resp = None
@@ -44,10 +44,10 @@ class FakeIPhone:
         self.pk = resp[2:]
         assert suite == "xWing"
         ss, enc = xwing_encapsulate(self.pk)
-        self.ctx = crypto.key_schedule(suite, ss, crypto.protocol_info(suite, IDENT))
-        assert bridge.handle_message(protocol.encode_keyx(suite, IDENT, enc)) == protocol.encode_result(True)
-        self.info = crypto.protocol_info(suite, IDENT)
-        h2a, _ = crypto.internet_contexts(IDENT)
+        self.ctx = crypto.key_schedule(suite, ss, crypto.protocol_info(suite, ident))
+        assert bridge.handle_message(protocol.encode_keyx(suite, ident, enc)) == protocol.encode_result(True)
+        self.info = crypto.protocol_info(suite, ident)
+        h2a, _ = crypto.internet_contexts(ident)
         self.chain = self.ctx.export(h2a, 32)
         self.index = 0
 
@@ -95,7 +95,7 @@ def test_internet_delivery_out_of_order_and_persistence(setup):
     bridge2 = Bridge(str(tmp / "state.json"), got.append)
     bridge2.internet_data(late)
     assert [g["n"] for g in got] == [0, 2, 1]
-    with pytest.raises(crypto.RatchetError):
+    with pytest.raises(ValueError, match="already used"):
         bridge2.internet_data(late)  # replay rejected
 
 
@@ -160,3 +160,64 @@ def test_log_messages_are_logged_not_answered(tmp_path, caplog):
     with caplog.at_level(logging.INFO):
         assert bridge.handle_message(protocol.encode_log("[transportsecurity] hello")) is None
     assert "iPhone [transportsecurity] hello" in caplog.text
+
+
+def ratchet_state(bridge, ident=IDENT):
+    return bridge.sessions[ident].incoming.to_dict()
+
+
+def test_internet_tries_every_session_newest_first(setup):
+    bridge, old_phone, got, tmp = setup
+    bridge.internet_data(old_phone.internet({"n": "old"}))
+    new_phone = FakeIPhone(bridge, ident="6F1A7C3E-1111-4000-8000-0000000000FF")
+    bridge.sessions[new_phone.ident].created += 10      # clearly the newer key exchange
+    before_old = ratchet_state(bridge)
+    # The newer session's message decrypts; the older ratchet is untouched.
+    bridge.internet_data(new_phone.internet({"n": "new"}, index=5))
+    assert ratchet_state(bridge) == before_old
+    # A message for the older session still works after the newer one was tried first.
+    bridge.internet_data(old_phone.internet({"n": "old2"}))
+    assert [g["n"] for g in got] == ["old", "new", "old2"]
+    assert bridge.sessions[new_phone.ident].incoming.next_index == 6
+
+
+def test_internet_accepts_big_gap_and_keeps_stored_keys_bounded(setup, monkeypatch):
+    monkeypatch.setattr(crypto, "MAX_FORWARD_GAP", 300)
+    monkeypatch.setattr(crypto, "MAX_STORED_SKIPPED", 20)
+    bridge, phone, got, _ = setup
+    late = phone.internet({"n": 199}, index=199)
+    bridge.internet_data(phone.internet({"n": 250}, index=250))   # gap of 250 > 20 stored keys
+    state = bridge.sessions[IDENT].incoming
+    assert state.next_index == 251
+    assert len(state.skipped) == 20 and min(state.skipped) == 230
+    bridge.internet_data(phone.internet({"n": 251}))                 # next one works
+    bridge.internet_data(phone.internet({"n": 240}, index=240))     # late, within the stored keys
+    with pytest.raises(ValueError, match="already used or too old"):
+        bridge.internet_data(late)                                    # older than the stored keys
+    assert [g["n"] for g in got] == [250, 251, 240]
+
+
+def test_internet_gap_above_the_limit_changes_nothing(setup, monkeypatch):
+    monkeypatch.setattr(crypto, "MAX_FORWARD_GAP", 300)
+    bridge, phone, got, tmp = setup
+    before, on_disk = ratchet_state(bridge), (tmp / "state.json").read_text()
+    with pytest.raises(ValueError, match="too far ahead"):
+        bridge.internet_data(phone.internet({"n": 1}, index=301))
+    assert ratchet_state(bridge) == before
+    assert (tmp / "state.json").read_text() == on_disk
+    bridge.internet_data(phone.internet({"n": 0}, index=0))
+    assert got == [{"n": 0, "transport": "internet"}]
+
+
+def test_forged_high_index_changes_nothing(setup):
+    bridge, phone, got, tmp = setup
+    real = phone.internet({"n": 0}, index=0)
+    raw = bytearray(base64.b64decode(real["data"]))
+    raw[4:8] = struct.pack("<I", 5000)                               # attacker picks the index
+    before, on_disk = ratchet_state(bridge), (tmp / "state.json").read_text()
+    with pytest.raises(ValueError, match="failed authentication"):
+        bridge.internet_data({**real, "data": base64.b64encode(raw).decode()})
+    assert ratchet_state(bridge) == before
+    assert (tmp / "state.json").read_text() == on_disk
+    bridge.internet_data(real)
+    assert got == [{"n": 0, "transport": "internet"}]

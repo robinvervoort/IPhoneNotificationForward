@@ -75,6 +75,18 @@ def test_ratchet_in_order_out_of_order_and_replay():
     assert r2.message_key(4) == keys[4]
 
 
+def test_ratchet_advance_changes_nothing_until_committed():
+    root = os.urandom(32)
+    r = crypto.ReceivingRatchet(chain_key=root)
+    key, new = r.advance(3)
+    assert (r.next_index, r.skipped, r.chain_key) == (0, {}, root)
+    assert new.next_index == 4 and sorted(new.skipped) == [0, 1, 2]
+    ck = root
+    for i in range(4):
+        mk, ck = crypto.ratchet_step(ck, i)
+    assert key == mk and new.chain_key == ck
+
+
 def test_internet_message_roundtrip():
     root = os.urandom(32)
     mk, _ = crypto.ratchet_step(root, 0)
