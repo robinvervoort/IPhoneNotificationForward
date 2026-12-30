@@ -239,7 +239,16 @@ def aes_gcm_open_combined(key: bytes, combined: bytes) -> bytes:
 # --------------------------------------------------------------------------
 
 RATCHET_LABEL = b"AccessoryTransportSecurity-RatchetKeys-"
-MAX_SKIPPED_KEYS = 2000  # Apple allows up to 50k; we keep state small.
+# How far a message index may jump ahead of the next expected one. The phone's
+# counter keeps running while internet deliveries don't reach us (Bluetooth
+# use, webhook errors), so gaps of thousands happen; at 2000 the bridge used to
+# reject every later internet message until the next key exchange. Each skipped
+# index costs one HKDF step (a few microseconds), so the worst case stays well
+# under a second. Our own limit; Apple's documented one was not verified.
+MAX_FORWARD_GAP = 100_000
+# How many keys of skipped indexes we keep for late arrivals (newest first).
+# Separate from the gap: the whole state file is rewritten on every message.
+MAX_STORED_SKIPPED = 2000
 
 
 def ratchet_step(chain_key: bytes, index: int) -> tuple[bytes, bytes]:
@@ -257,24 +266,37 @@ class ReceivingRatchet:
     next_index: int = 0
     skipped: dict[int, bytes] = field(default_factory=dict)
 
-    def message_key(self, index: int) -> bytes:
-        """Return the key for ``index``; each key can be used only once."""
+    def advance(self, index: int) -> tuple[bytes, "ReceivingRatchet"]:
+        """Key for ``index`` and the ratchet state after using it.
+
+        Changes nothing itself: the caller keeps the returned state only once
+        the message has authenticated, so a forged or misrouted message leaves
+        the ratchet as it was."""
         if index < self.next_index:
-            key = self.skipped.pop(index, None)
-            if key is None:
+            if index not in self.skipped:
                 raise RatchetError(f"message index {index} already used or too old")
-            return key
-        if index - self.next_index > MAX_SKIPPED_KEYS:
+            skipped = dict(self.skipped)
+            key = skipped.pop(index)
+            return key, ReceivingRatchet(self.chain_key, self.next_index, skipped)
+        if index - self.next_index > MAX_FORWARD_GAP:
             raise RatchetError(f"message index {index} too far ahead of {self.next_index}")
-        while self.next_index < index:
-            mk, self.chain_key = ratchet_step(self.chain_key, self.next_index)
-            self.skipped[self.next_index] = mk
-            self.next_index += 1
-        mk, self.chain_key = ratchet_step(self.chain_key, index)
-        self.next_index = index + 1
-        while len(self.skipped) > MAX_SKIPPED_KEYS:
-            self.skipped.pop(min(self.skipped))
-        return mk
+        chain_key, skipped = self.chain_key, dict(self.skipped)
+        keep_from = index - MAX_STORED_SKIPPED  # only the newest skipped keys are kept
+        for i in range(self.next_index, index):
+            mk, chain_key = ratchet_step(chain_key, i)
+            if i >= keep_from:
+                skipped[i] = mk
+        mk, chain_key = ratchet_step(chain_key, index)
+        if len(skipped) > MAX_STORED_SKIPPED:
+            for old in sorted(skipped)[:len(skipped) - MAX_STORED_SKIPPED]:
+                del skipped[old]
+        return mk, ReceivingRatchet(chain_key, index + 1, skipped)
+
+    def message_key(self, index: int) -> bytes:
+        """Return the key for ``index`` and use it up (each key works once)."""
+        key, new = self.advance(index)
+        self.chain_key, self.next_index, self.skipped = new.chain_key, new.next_index, new.skipped
+        return key
 
     def to_dict(self) -> dict:
         return {

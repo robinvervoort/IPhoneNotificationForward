@@ -195,18 +195,30 @@ class Bridge:
         """
         data = base64.b64decode(payload["data"])
         key_id, index, ciphertext = crypto.parse_internet_message(data)
-        session = next((s for s in self.sessions.values() if s.key_id == key_id), None)
-        if session is None or session.incoming is None:
+        # key_id is derived from the bridge's own X-Wing key, so every session
+        # shares it: try each one, newest first, until one authenticates.
+        candidates = sorted((s for s in self.sessions.values() if s.key_id == key_id and s.incoming),
+                            key=lambda s: -s.created)
+        if not candidates:
             raise ValueError(f"unknown key id {key_id.hex()} (re-pair the iPhone over Bluetooth)")
-        backup = session.incoming.to_dict()
-        message_key = session.incoming.message_key(index)
-        try:
-            plaintext = crypto.aes_gcm_open_combined(message_key, ciphertext)
-        except InvalidTag:
-            session.incoming = crypto.ReceivingRatchet.from_dict(backup)
-            raise ValueError("internet message failed authentication") from None
-        self._save()
-        self._deliver(plaintext, "internet")
+        reasons = []
+        for session in candidates:
+            try:
+                message_key, ratchet = session.incoming.advance(index)
+                plaintext = crypto.aes_gcm_open_combined(message_key, ciphertext)
+            except crypto.RatchetError as e:
+                reasons.append(str(e))
+                continue
+            except InvalidTag:
+                reasons.append(f"message index {index} failed authentication")
+                continue
+            session.incoming = ratchet
+            self._save()
+            self._deliver(plaintext, "internet")
+            return
+        if len(candidates) > 1:
+            raise ValueError(f"no session could decrypt it ({len(candidates)} tried, newest: {reasons[0]})")
+        raise ValueError(reasons[0])
 
     # -------------------------------------------------------------- delivery
 

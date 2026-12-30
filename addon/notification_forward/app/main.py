@@ -186,10 +186,17 @@ async def run() -> None:
         bridge = Bridge(STATE_PATH, on_notification)
 
         async def on_inbound(data: dict) -> None:
+            error = None
             try:
                 bridge.internet_data(data)
             except Exception as e:  # noqa: BLE001
-                log.warning("Internet delivery rejected: %s", e)
+                error = str(e) or type(e).__name__
+                log.warning("Internet delivery rejected: %s", error)
+            if publisher is not None:
+                try:
+                    await publisher.internet_result(error)
+                except Exception as e:  # noqa: BLE001 - MQTT down: the log line above stays
+                    log.debug("Could not publish the internet delivery status: %s", e)
 
         if publisher is not None and isinstance(publisher.stats.night, SleepPeriods):
             loop.create_task(follow_sleep(ha, publisher.stats, publisher))
